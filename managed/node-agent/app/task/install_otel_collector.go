@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"node-agent/app/binlayout"
 	"node-agent/app/task/module"
 	pb "node-agent/generated/service"
 	"node-agent/util"
@@ -146,11 +147,17 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
+	release, err := h.prepareOtelCollectorRelease(ctx, h.param.GetYbHomeDir())
+	if err != nil {
+		util.FileLogger().Error(ctx, err.Error())
+		return nil, err
+	}
 
 	// Runs ahead of the stop in 4) and the config swap in 5) so a rejected config leaves the
 	// running collector and its existing config.yml untouched.
 	if h.param.GetOtelColConfigFile() != "" {
-		if err = h.validateOtelCollectorConfig(ctx, h.param.GetYbHomeDir()); err != nil {
+		binary := filepath.Join(release.dir, otelCollectorInstalledBinary)
+		if err = h.validateOtelCollectorConfig(ctx, binary); err != nil {
 			util.FileLogger().Error(ctx, err.Error())
 			return nil, err
 		}
@@ -191,7 +198,8 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		return nil, err
 	}
 	// 5) Configure the otel-collector service.
-	if err = h.configureOtelCollector(ctx, h.param.GetYbHomeDir()); err != nil {
+	configFile := filepath.Join(release.dir, otelCollectorConfigName)
+	if err = h.configureOtelCollector(ctx, h.param.GetYbHomeDir(), configFile); err != nil {
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
@@ -203,9 +211,16 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
-	// 5c) Stop the root collector, if any, as late as possible: it keeps exporting if a step
+	// 5c) Swap pkg to the new version. The old one becomes prev, the rollback target. It runs
+	// before the root stop, so a failed swap leaves a root collector exporting.
+	if err = release.layout.Activate(ctx, release.version); err != nil {
+		util.FileLogger().Error(ctx, err.Error())
+		return nil, err
+	}
+	// 5d) Stop the root collector, if any, as late as possible: it keeps exporting if a step
 	// above fails, and it holds the port and queue the user collector needs in 6).
-	h.stopRootOtelCollector(ctx)
+	rootMayRun := h.stopRootOtelCollector(ctx)
+	h.syncFlatOtelCollector(ctx, h.param.GetYbHomeDir(), release.dir, rootMayRun)
 
 	// 6) Start and enable the service only if config file exists
 	if h.param.GetOtelColConfigFile() != "" {
@@ -222,6 +237,13 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 			return nil, err
 		}
 	}
+	// 7) Each version change adds a release dir. Prune runs after the start, so a failed start
+	// keeps the old releases. A failure only leaves extra dirs behind.
+	if removed, err := release.layout.Prune(ctx); err != nil {
+		util.FileLogger().Warnf(ctx, "Failed to remove old otel-collector releases: %s", err)
+	} else if len(removed) > 0 {
+		util.FileLogger().Infof(ctx, "Removed otel-collector releases %v", removed)
+	}
 	return nil, nil
 }
 
@@ -229,12 +251,12 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 // service runs, so an exporter that fails to build still has to be caught after start.
 func (h *InstallOtelCollector) validateOtelCollectorConfig(
 	ctx context.Context,
-	ybHome string,
+	binary string,
 ) error {
 	cmd := fmt.Sprintf(
 		"%s validate --config=file:%s",
-		filepath.Join(ybHome, "otel-collector", otelCollectorInstalledBinary),
-		h.param.GetOtelColConfigFile(),
+		shellSingleQuote(binary),
+		shellSingleQuote(h.param.GetOtelColConfigFile()),
 	)
 	// The new config may reference credentials that are not in the env file yet.
 	if _, err := module.RunShellCmdWithEnv(
@@ -252,7 +274,8 @@ func (h *InstallOtelCollector) execOtelCollectorSetupSteps(
 ) error {
 	pkgName := filepath.Base(h.param.GetOtelColPackagePath())
 	otelCollectorPackagePath := filepath.Join(h.param.GetRemoteTmp(), pkgName)
-	otelCollectorDirectory := filepath.Join(ybHome, "otel-collector")
+	otelCollectorDirectory := otelCollectorDir(ybHome)
+	staging := filepath.Join(otelCollectorDirectory, "releases", otelCollectorStagingDir)
 	mountPoint := ""
 	if len(h.param.GetMountPoints()) > 0 {
 		mountPoint = h.param.GetMountPoints()[0]
@@ -264,28 +287,32 @@ func (h *InstallOtelCollector) execOtelCollectorSetupSteps(
 	}{
 		ensureOtelCollectorDirStep(ybHome),
 		{
+			// A crash can leave a staging dir behind, so start from an empty one.
+			"create-otel-collector-staging-dir",
+			fmt.Sprintf("rm -rf %s && mkdir -p %s", shellSingleQuote(staging),
+				shellSingleQuote(staging)),
+		},
+		{
 			"untar-otel-collector",
 			fmt.Sprintf(
 				"tar --no-same-owner -xzvf %s -C %s",
 				otelCollectorPackagePath,
-				otelCollectorDirectory,
+				shellSingleQuote(staging),
 			),
 		},
 		{
-			// mv rather than cp: rename(2) succeeds even when the previous binary is still mapped
-			// by a running collector, which overwriting in place would not (ETXTBSY).
 			"rename-otel-collector-binary",
 			fmt.Sprintf(
 				"mv -f %s %s",
-				filepath.Join(otelCollectorDirectory, otelCollectorPackagedBinary),
-				filepath.Join(otelCollectorDirectory, otelCollectorInstalledBinary),
+				shellSingleQuote(filepath.Join(staging, otelCollectorPackagedBinary)),
+				shellSingleQuote(filepath.Join(staging, otelCollectorInstalledBinary)),
 			),
 		},
 		{
 			fmt.Sprintf("ensure 755 permission for %s", otelCollectorInstalledBinary),
 			fmt.Sprintf(
 				"chmod -R 755 %s",
-				filepath.Join(otelCollectorDirectory, otelCollectorInstalledBinary),
+				shellSingleQuote(filepath.Join(staging, otelCollectorInstalledBinary)),
 			),
 		},
 		{
@@ -336,8 +363,12 @@ func (h *InstallOtelCollector) execOtelCollectorSetupSteps(
 	return nil
 }
 
-func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHome string) error {
-	otelCollectorConfigFile := filepath.Join(ybHome, "otel-collector", "config.yml")
+// configureOtelCollector writes configFile and the credentials. Without a config file in the
+// request, it only removes them.
+func (h *InstallOtelCollector) configureOtelCollector(
+	ctx context.Context,
+	ybHome, otelCollectorConfigFile string,
+) error {
 	otelColLogCleanupEnv := filepath.Join(ybHome, "otel-collector", "log_cleanup_env")
 	awsCredsFile := filepath.Join(ybHome, ".aws", "credentials")
 	gcpCredsFile := filepath.Join(ybHome, "otel-collector", "gcp_creds")
@@ -461,7 +492,7 @@ func (h *InstallOtelCollector) disableUserOtelCollectorWithoutManager(ctx contex
 	if err := h.removeOtelCollectorWantsLink(ctx, info.User.HomeDir); err != nil {
 		return err
 	}
-	binary := otelCollectorUnitBinary(h.param.GetYbHomeDir())
+	binaries := otelCollectorUnitBinaries(h.param.GetYbHomeDir())
 	// The unit restarts every RestartSec, so one check can miss a crash-looping collector.
 	running, err := otelCollectorRunsWithin(
 		ctx,
@@ -473,11 +504,11 @@ func (h *InstallOtelCollector) disableUserOtelCollectorWithoutManager(ctx contex
 				ctx,
 				h.username,
 				"CheckOtelCollectorProcess",
-				otelCollectorProcessCheckCmd(binary, "/proc"),
+				otelCollectorProcessCheckCmd(binaries, "/proc"),
 				nil,
 			)
 			if err != nil {
-				return false, fmt.Errorf("check for a running %s: %w", binary, err)
+				return false, fmt.Errorf("check for a running otel-collector: %w", err)
 			}
 			return strings.TrimSpace(cmdInfo.StdOut.String()) != "", nil
 		},
@@ -486,7 +517,7 @@ func (h *InstallOtelCollector) disableUserOtelCollectorWithoutManager(ctx contex
 		return err
 	}
 	if running {
-		return otelCollectorStillRunningError(binary)
+		return otelCollectorStillRunningError(strings.Join(binaries, " or "))
 	}
 	msg := "No user systemd manager: otel-collector unit disabled by removing its link"
 	util.FileLogger().Warnf(ctx, "%s", msg)
@@ -515,21 +546,27 @@ func (h *InstallOtelCollector) removeOtelCollectorWantsLink(
 	return err
 }
 
-// otelCollectorUnitBinary returns the binary path as the unit's ExecStart writes it.
-// filepath.Join would clean it, so pgrep would miss a yb_home_dir that ends in "/".
-func otelCollectorUnitBinary(ybHome string) string {
-	return ybHome + "/otel-collector/" + otelCollectorInstalledBinary
+// otelCollectorUnitBinaries returns the binary paths as the unit's ExecStart writes them: pkg,
+// and the flat path of units written before the versioned layout. filepath.Join would clean
+// them, so pgrep would miss a yb_home_dir that ends in "/".
+func otelCollectorUnitBinaries(ybHome string) []string {
+	dir := ybHome + "/otel-collector/"
+	return []string{dir + "pkg/" + otelCollectorInstalledBinary, dir + otelCollectorInstalledBinary}
 }
 
 // otelCollectorRootCgroup is the cgroup of a process that the root unit runs.
 const otelCollectorRootCgroup = "/system.slice/" + OtelCollectorService
 
-// otelCollectorProcessCheckCmd prints the PIDs of collectors that run binary. It skips the root
+// otelCollectorProcessCheckCmd prints the PIDs of collectors that run binaries. It skips the root
 // unit's, which the root stop handles if YBA did not turn it off, and those that exited after
 // pgrep (grep exits 2). pgrep exits 1 when nothing matches; a higher exit is a pgrep error and
 // must fail.
-func otelCollectorProcessCheckCmd(binary, procDir string) string {
-	pattern := shellSingleQuote("^" + regexp.QuoteMeta(binary) + "( |$)")
+func otelCollectorProcessCheckCmd(binaries []string, procDir string) string {
+	quoted := make([]string, len(binaries))
+	for i, b := range binaries {
+		quoted[i] = regexp.QuoteMeta(b)
+	}
+	pattern := shellSingleQuote("^(" + strings.Join(quoted, "|") + ")( |$)")
 	proc := shellSingleQuote(procDir) + `/"$p"`
 	return fmt.Sprintf(
 		`pids=$(pgrep -f %s); rc=$?; [ "$rc" -le 1 ] || exit "$rc"; `+
@@ -596,13 +633,15 @@ func (h *InstallOtelCollector) hasYbaRootOtelCollectorUnit(ctx context.Context) 
 	if err != nil {
 		return false, err
 	}
-	binary := otelCollectorUnitBinary(h.param.GetYbHomeDir())
-	if !execStartRuns(execStart, binary) {
-		util.FileLogger().Infof(ctx, "The root-level %s does not run %s, so it is left alone",
-			otelCollectorRootUnitName, binary)
-		return false, nil
+	binaries := otelCollectorUnitBinaries(h.param.GetYbHomeDir())
+	for _, binary := range binaries {
+		if execStartRuns(execStart, binary) {
+			return true, nil
+		}
 	}
-	return true, nil
+	util.FileLogger().Infof(ctx, "The root-level %s does not run %s, so it is left alone",
+		otelCollectorRootUnitName, strings.Join(binaries, " or "))
+	return false, nil
 }
 
 // execStartRuns reports whether the last command in systemctl show ExecStart output, such as
@@ -641,13 +680,16 @@ func (h *InstallOtelCollector) stopUserOtelCollectorForInstall(ctx context.Conte
 // stopRootOtelCollector stops a root-level collector unit. Earlier installs wrote the user unit
 // also on root-systemd nodes, so a node can have both, and node agent only runs the user unit.
 // A failure only warns. On the install path, a root collector that still runs can then make the
-// user collector start fail. YBA turns the stop off with stopRootCollector false.
-func (h *InstallOtelCollector) stopRootOtelCollector(ctx context.Context) {
+// user collector start fail. YBA turns the stop off with stopRootCollector false. It returns
+// whether a root unit may still run.
+func (h *InstallOtelCollector) stopRootOtelCollector(ctx context.Context) bool {
 	if h.skipRootStop(ctx) {
-		return
+		return true
 	}
 	msg := ""
 	switch h.stopRootUnit(ctx) {
+	case rootOtelCollectorNotRunning:
+		return false
 	case rootOtelCollectorStopFailed:
 		msg = fmt.Sprintf("The root-level %s could not be stopped or disabled, so it can keep"+
 			" running and exporting, or start at boot. Check its sudoers rules and the node-agent"+
@@ -660,6 +702,7 @@ func (h *InstallOtelCollector) stopRootOtelCollector(ctx context.Context) {
 		util.FileLogger().Warnf(ctx, "%s", msg)
 		h.logOut.WriteLine("%s", msg)
 	}
+	return true
 }
 
 // skipRootStop reports whether YBA turned the root stop off, with one log line if it did.
@@ -840,17 +883,25 @@ func (h *InstallOtelCollector) disableOtelCollector(ctx context.Context, ybHome 
 		return err
 	}
 	// configureOtelCollector writes into this directory, and this path skips the package setup.
+	root := otelCollectorDir(ybHome)
 	steps := []struct {
 		Desc string
 		Cmd  string
 	}{
 		ensureOtelCollectorDirStep(ybHome),
+		{
+			// A node that is not migrated yet has the flat config.
+			"remove-flat-otel-collector-config-file",
+			"rm -f " + shellSingleQuote(filepath.Join(root, otelCollectorConfigName)),
+		},
 	}
 	if err := module.RunShellSteps(ctx, h.username, steps, h.logOut); err != nil {
 		return err
 	}
 	// No config file is sent in this mode, so this removes config.yml and the credentials.
-	return h.configureOtelCollector(ctx, ybHome)
+	configFile := filepath.Join(
+		binlayout.New(root, h.username, h.logOut).PkgPath(), otelCollectorConfigName)
+	return h.configureOtelCollector(ctx, ybHome, configFile)
 }
 
 func (h *InstallOtelCollector) sortedSecretEnvKeys() []string {

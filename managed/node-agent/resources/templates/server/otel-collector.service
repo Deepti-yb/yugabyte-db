@@ -11,8 +11,9 @@ User={{ user_name }}
 Group={{ user_name }}
 {% endif %}
 # Start
-ExecStart={{yb_home_dir}}/otel-collector/otelcol-contrib \
-    --config=file:{{yb_home_dir}}/otel-collector/config.yml
+# pkg links to the active release dir, so a version swap does not change the unit.
+ExecStart={{yb_home_dir}}/otel-collector/pkg/otelcol-contrib \
+    --config=file:{{yb_home_dir}}/otel-collector/pkg/config.yml
 Restart=always
 RestartSec=5
 # Stop -> SIGTERM - 10s - SIGKILL (if not stopped)

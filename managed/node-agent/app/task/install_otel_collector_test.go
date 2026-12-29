@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,44 @@ func TestDisableOtelCollectorWithoutUnitOrDir(t *testing.T) {
 		}
 		if got, err := os.ReadFile(creds); err != nil || string(got) != "[default]\n" {
 			t.Fatalf("%q: want only the managed block removed, got %q, err=%v", name, got, err)
+		}
+	}
+}
+
+// The disable removes the active release config through pkg and the config of a flat node, and
+// keeps the binaries and the prev config.
+func TestDisableOtelCollectorRemovesReleaseConfig(t *testing.T) {
+	ybHome := t.TempDir()
+	handler := newDisableCollectorHandler(t, ybHome)
+	handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
+		return rootOtelCollectorNotRunning
+	}
+	skipIfUserOtelCollectorUnit(t, handler)
+	root := otelCollectorDir(ybHome)
+	files := map[string]bool{
+		"config.yml":                 false,
+		"otelcol-contrib":            true,
+		"releases/2/config.yml":      false,
+		"releases/2/otelcol-contrib": true,
+		"releases/1/config.yml":      true,
+	}
+	for name := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("releases/2", filepath.Join(root, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.disableOtelCollector(context.Background(), ybHome); err != nil {
+		t.Fatalf("disableOtelCollector: %v", err)
+	}
+	for name, kept := range files {
+		if _, err := os.Stat(filepath.Join(root, name)); (err == nil) != kept {
+			t.Errorf("%s: want kept %v, got err %v", name, kept, err)
 		}
 	}
 }
@@ -220,13 +259,15 @@ func TestStopRootOtelCollector(t *testing.T) {
 		skipRoot bool
 		wantStop bool
 		want     string
+		mayRun   bool
 	}{
 		{name: "root stopped", rootStop: rootOtelCollectorNotRunning, wantStop: true},
 		{name: "root stop fails", rootStop: rootOtelCollectorStopFailed, wantStop: true,
-			want: "Check its sudoers rules"},
+			want: "Check its sudoers rules", mayRun: true},
 		{name: "root state unknown", rootStop: rootOtelCollectorStateUnknown, wantStop: true,
-			want: "could not be read"},
-		{name: "root stop turned off", rootStop: rootOtelCollectorStopFailed, skipRoot: true},
+			want: "could not be read", mayRun: true},
+		{name: "root stop turned off", rootStop: rootOtelCollectorStopFailed, skipRoot: true,
+			mayRun: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -237,7 +278,9 @@ func TestStopRootOtelCollector(t *testing.T) {
 				stopped = true
 				return tc.rootStop
 			}
-			handler.stopRootOtelCollector(context.Background())
+			if mayRun := handler.stopRootOtelCollector(context.Background()); mayRun != tc.mayRun {
+				t.Fatalf("root may run=%v, want %v", mayRun, tc.mayRun)
+			}
 			if stopped != tc.wantStop {
 				t.Fatalf("root stop ran=%v, want %v", stopped, tc.wantStop)
 			}
@@ -277,8 +320,9 @@ func TestHasYbaRootOtelCollectorUnit(t *testing.T) {
 		t.Fatalf("write unit: %v", err)
 	}
 	for command, want := range map[string]bool{
-		"/home/yugabyte/otel-collector/otelcol-contrib": true,
-		"/usr/bin/otelcol-contrib":                      false,
+		"/home/yugabyte/otel-collector/pkg/otelcol-contrib": true,
+		"/home/yugabyte/otel-collector/otelcol-contrib":     true,
+		"/usr/bin/otelcol-contrib":                          false,
 	} {
 		execStart = "ExecStart={ path=" + command + " ; argv[]=" + command + " --config c }"
 		if inUse, err := handler.rootOtelCollectorActiveOrEnabled(ctx); err != nil ||
@@ -289,7 +333,7 @@ func TestHasYbaRootOtelCollectorUnit(t *testing.T) {
 }
 
 func TestExecStartRuns(t *testing.T) {
-	binary := otelCollectorUnitBinary("/home/yugabyte/")
+	binary := otelCollectorUnitBinaries("/home/yugabyte/")[1]
 	ours := "/home/yugabyte/otel-collector/otelcol-contrib"
 	entry := func(path string) string {
 		return "{ path=" + path + " ; argv[]=" + path + " --config c ; ignore_errors=no ; pid=0 }"
@@ -494,7 +538,8 @@ const fakePgrepEchoPattern = "pattern"
 // mode, the fake prints its pattern to stderr.
 func runWithFakePgrep(
 	t *testing.T,
-	binary, procDir, out string,
+	binaries []string,
+	procDir, out string,
 	rc int,
 ) (string, string, error) {
 	dir := t.TempDir()
@@ -506,7 +551,7 @@ exit "$FAKE_PGREP_RC"
 	if err := os.WriteFile(filepath.Join(dir, "pgrep"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake pgrep: %v", err)
 	}
-	cmd := exec.Command("bash", "-c", otelCollectorProcessCheckCmd(binary, procDir))
+	cmd := exec.Command("bash", "-c", otelCollectorProcessCheckCmd(binaries, procDir))
 	cmd.Env = append(os.Environ(),
 		"PATH="+dir+":"+os.Getenv("PATH"),
 		"FAKE_PGREP_OUT="+out,
@@ -520,7 +565,7 @@ exit "$FAKE_PGREP_RC"
 
 // Only pgrep exit 1 means "not running"; a pgrep error must fail the check.
 func TestOtelCollectorProcessCheckCmdExitCodes(t *testing.T) {
-	binary := "/home/yugabyte/otel-collector/otelcol-contrib"
+	binary := []string{"/home/yugabyte/otel-collector/otelcol-contrib"}
 	procDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(procDir, "123"), 0755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -562,7 +607,7 @@ func TestOtelCollectorProcessCheckCmdSkipsRootUnit(t *testing.T) {
 			t.Fatalf("write cgroup: %v", err)
 		}
 	}
-	binary := "/home/yugabyte/otel-collector/otelcol-contrib"
+	binary := []string{"/home/yugabyte/otel-collector/otelcol-contrib"}
 	// PID 789 exited after pgrep, so it has no /proc entry.
 	out, _, err := runWithFakePgrep(t, binary, procDir, "123\n456\n789", 0)
 	if err != nil || out != "456" {
@@ -572,9 +617,11 @@ func TestOtelCollectorProcessCheckCmdSkipsRootUnit(t *testing.T) {
 
 // A path with a quote or a regex metacharacter must reach pgrep as a literal match.
 func TestOtelCollectorProcessCheckCmdEscapesPath(t *testing.T) {
-	binary := "/home/o'neil/yb.home/otel-collector/otelcol-contrib"
-	_, pattern, err := runWithFakePgrep(t, binary, t.TempDir(), fakePgrepEchoPattern, 0)
-	want := `^/home/o'neil/yb\.home/otel-collector/otelcol-contrib( |$)`
+	binaries := otelCollectorUnitBinaries("/home/o'neil/yb.home")
+	binary := binaries[0]
+	_, pattern, err := runWithFakePgrep(t, binaries, t.TempDir(), fakePgrepEchoPattern, 0)
+	want := `^(/home/o'neil/yb\.home/otel-collector/pkg/otelcol-contrib|` +
+		`/home/o'neil/yb\.home/otel-collector/otelcol-contrib)( |$)`
 	if err != nil || pattern != want {
 		t.Fatalf("want pattern %q, got %q (err %v)", want, pattern, err)
 	}
@@ -601,7 +648,7 @@ func TestOtelCollectorProcessCheckCmdEscapesPath(t *testing.T) {
 	wantPID := fmt.Sprint(proc.Process.Pid)
 	var got string
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		cmd := otelCollectorProcessCheckCmd(binary, "/proc")
+		cmd := otelCollectorProcessCheckCmd(binaries, "/proc")
 		stdout, err := exec.Command("bash", "-c", cmd).Output()
 		if err != nil {
 			t.Fatalf("process check: %v", err)
@@ -615,10 +662,13 @@ func TestOtelCollectorProcessCheckCmdEscapesPath(t *testing.T) {
 }
 
 // pgrep matches the command line text, so the path must not be cleaned.
-func TestOtelCollectorUnitBinaryKeepsExecStartText(t *testing.T) {
-	got := otelCollectorUnitBinary("/home/yugabyte/")
-	want := "/home/yugabyte//otel-collector/" + otelCollectorInstalledBinary
-	if got != want {
+func TestOtelCollectorUnitBinariesKeepExecStartText(t *testing.T) {
+	got := otelCollectorUnitBinaries("/home/yugabyte/")
+	want := []string{
+		"/home/yugabyte//otel-collector/pkg/" + otelCollectorInstalledBinary,
+		"/home/yugabyte//otel-collector/" + otelCollectorInstalledBinary,
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("want %q, got %q", want, got)
 	}
 }
